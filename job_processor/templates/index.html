@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="Distributed job queue dashboard">
+    <title>Job Processor</title>
+    <link rel="stylesheet" href="/static/app.css">
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="hero">
+        <div>
+          <div class="eyebrow"><span class="live-dot"></span> Queue online</div>
+          <h1>Distributed Job Queue</h1>
+          <p>Durable processing with leases, retries, and a dead-letter queue.</p>
+        </div>
+        <div class="hero-actions">
+          <span class="api-identity">user-1</span>
+          <button class="button button-primary" id="open-submit" type="button">
+            <span aria-hidden="true">＋</span> Submit job
+          </button>
+        </div>
+      </header>
+
+      <section class="metrics" aria-label="Queue metrics">
+        <article class="metric metric-pending"><span>Pending</span><strong id="metric-pending">0</strong></article>
+        <article class="metric metric-running"><span>Running</span><strong id="metric-running">0</strong></article>
+        <article class="metric metric-done"><span>Done</span><strong id="metric-done">0</strong></article>
+        <article class="metric metric-failed"><span>Failed</span><strong id="metric-failed">0</strong></article>
+        <article class="metric metric-dlq"><span>DLQ</span><strong id="metric-dlq">0</strong></article>
+        <article class="metric metric-total"><span>Total jobs</span><strong id="metric-total">0</strong></article>
+      </section>
+
+      <div class="queue-meta">
+        <p id="refresh-status">Loading queue…</p>
+        <button class="button button-quiet" id="refresh" type="button">Refresh</button>
+      </div>
+      <section id="job-sections" aria-live="polite"></section>
+    </main>
+
+    <div class="backdrop" id="backdrop" hidden></div>
+
+    <aside class="drawer" id="details-drawer" aria-labelledby="details-title" hidden>
+      <div class="drawer-header">
+        <div><span class="drawer-kicker">Inspection</span><h2 id="details-title">Job details</h2></div>
+        <button class="icon-button close-drawer" type="button" aria-label="Close details">×</button>
+      </div>
+      <div class="drawer-content" id="details-content"></div>
+    </aside>
+
+    <aside class="drawer" id="submit-drawer" aria-labelledby="submit-title" hidden>
+      <form id="submit-form">
+        <div class="drawer-header">
+          <div><span class="drawer-kicker">New work</span><h2 id="submit-title">Submit a job</h2></div>
+          <button class="icon-button close-drawer" type="button" aria-label="Close form">×</button>
+        </div>
+        <div class="drawer-content">
+          <label for="payload">Payload <span>JSON</span></label>
+          <p class="field-help">The worker receives this value as the job payload.</p>
+          <textarea id="payload" rows="14" spellcheck="false">{
+  "value": "demo text"
+}</textarea>
+          <p class="form-error" id="submit-error" role="alert"></p>
+        </div>
+        <div class="drawer-footer">
+          <button class="button button-secondary close-drawer" type="button">Cancel</button>
+          <button class="button button-primary" id="submit-button" type="submit">Submit job</button>
+        </div>
+      </form>
+    </aside>
+
+    <div class="toast" id="toast" role="status" hidden></div>
+  </body>
+</html>
+

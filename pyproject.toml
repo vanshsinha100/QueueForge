@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "job-processor"
+version = "1.0.0"
+description = "A dependency-free distributed job queue prototype with a web dashboard"
+requires-python = ">=3.11"
+
+[project.scripts]
+job-processor-server = "job_processor.api:main"
+job-processor-worker = "job_processor.worker:main"
+
+[tool.setuptools.package-data]
+job_processor = ["schema.sql", "static/*", "templates/*"]
