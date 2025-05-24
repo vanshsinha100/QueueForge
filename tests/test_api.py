@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import json
 import tempfile
-import threading
 import unittest
-import urllib.error
-import urllib.request
 from pathlib import Path
 
-from job_processor.api import create_server
+from fastapi.testclient import TestClient
+
+from job_processor.api import MAX_BODY_BYTES, create_app
 from job_processor.config import Config
 
 
@@ -20,15 +19,11 @@ class ApiTests(unittest.TestCase):
             port=0,
             database_path=Path(self.temporary_directory.name) / "queue.db",
         )
-        self.server = create_server(self.config)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.base_url = f"http://127.0.0.1:{self.server.server_port}"
+        self.client_context = TestClient(create_app(self.config))
+        self.client = self.client_context.__enter__()
 
     def tearDown(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
+        self.client_context.__exit__(None, None, None)
         self.temporary_directory.cleanup()
 
     def request(
@@ -46,21 +41,13 @@ class ApiTests(unittest.TestCase):
         if body is not None:
             headers["Content-Type"] = "application/json"
             data = json.dumps(body).encode()
-        request = urllib.request.Request(
-            self.base_url + path,
-            data=data,
+        response = self.client.request(
             headers=headers,
             method=method,
+            url=path,
+            content=data,
         )
-        try:
-            response = urllib.request.urlopen(request, timeout=2)
-        except urllib.error.HTTPError as error:
-            try:
-                return error.code, json.loads(error.read())
-            finally:
-                error.close()
-        with response:
-            return response.status, json.loads(response.read())
+        return response.status_code, response.json()
 
     def test_health_is_public(self) -> None:
         status, body = self.request("GET", "/health", api_key=None)
@@ -71,6 +58,21 @@ class ApiTests(unittest.TestCase):
         status, body = self.request("GET", "/jobs", api_key=None)
         self.assertEqual(status, 401)
         self.assertEqual(body["error"], "Missing Authorization Header")
+
+        status, body = self.request("GET", "/jobs", api_key="not-a-real-key")
+        self.assertEqual(status, 403)
+        self.assertEqual(body["error"], "Invalid API Key")
+
+    def test_dashboard_and_fastapi_documentation_are_public(self) -> None:
+        dashboard = self.client.get("/")
+        self.assertEqual(dashboard.status_code, 200)
+        self.assertIn("Distributed Job Queue", dashboard.text)
+        self.assertEqual(self.client.get("/static/app.js").status_code, 200)
+
+        self.assertEqual(self.client.get("/docs").status_code, 200)
+        schema = self.client.get("/openapi.json").json()
+        self.assertEqual(schema["info"]["title"], "Distributed Job Queue API")
+        self.assertIn("/jobs", schema["paths"])
 
     def test_submit_list_get_and_metrics(self) -> None:
         status, submitted = self.request("POST", "/jobs", {"payload": {"value": 42}})
@@ -120,6 +122,27 @@ class ApiTests(unittest.TestCase):
     def test_rejects_non_standard_json_numbers(self) -> None:
         status, _ = self.request("POST", "/jobs", {"payload": float("nan")})
         self.assertEqual(status, 400)
+
+    def test_fastapi_validation_preserves_api_error_contract(self) -> None:
+        headers = {
+            "Authorization": "Bearer user-1-key",
+            "Content-Type": "application/json",
+        }
+        malformed = self.client.post("/jobs", headers=headers, content=b'{"payload":')
+        self.assertEqual(malformed.status_code, 400)
+        self.assertEqual(malformed.json()["error"], "Invalid JSON body")
+
+        empty = self.client.post("/jobs", headers=headers)
+        self.assertEqual(empty.status_code, 400)
+        self.assertEqual(empty.json()["error"], "Missing request body")
+
+        oversized = self.client.post(
+            "/jobs",
+            headers=headers,
+            content=b"x" * (MAX_BODY_BYTES + 1),
+        )
+        self.assertEqual(oversized.status_code, 413)
+        self.assertEqual(oversized.json()["error"], "Request body too large")
 
 
 if __name__ == "__main__":

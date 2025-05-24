@@ -1,15 +1,21 @@
-"""HTTP API and dashboard server implemented with Python's standard library."""
+"""FastAPI application for the job queue REST API and dashboard."""
 
 from __future__ import annotations
 
 import argparse
-import json
 import logging
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
-from urllib.parse import unquote, urlparse
+from typing import Annotated, Any
+
+import uvicorn
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, field_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .config import Config
 from .database import JobStore, QueueLimitError, VALID_STATUSES
@@ -20,202 +26,203 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 MAX_BODY_BYTES = 1_048_576
 
 
-def reject_non_finite_json(value: str) -> None:
-    raise ValueError(f"Non-finite JSON number: {value}")
+class JobSubmissionRequest(BaseModel):
+    """A JSON value to enqueue for asynchronous processing."""
+
+    payload: Any
+
+    @field_validator("payload")
+    @classmethod
+    def payload_must_not_be_null(cls, value: Any) -> Any:
+        if value is None:
+            raise ValueError("payload cannot be null")
+        return value
 
 
-class JobProcessorServer(ThreadingHTTPServer):
-    daemon_threads = True
-
-    def __init__(self, address: tuple[str, int], store: JobStore, config: Config) -> None:
-        self.store = store
-        self.config = config
-        super().__init__(address, JobRequestHandler)
+def get_store(request: Request) -> JobStore:
+    return request.app.state.store
 
 
-class JobRequestHandler(BaseHTTPRequestHandler):
-    server: JobProcessorServer
+def authenticate(
+    request: Request,
+    authorization: Annotated[str | None, Header()] = None,
+) -> str:
+    """Resolve a prototype bearer key to its user without leaking valid keys."""
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Missing Authorization Header")
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=403, detail="Invalid API Key")
+    user_id = request.app.state.config.users.get(authorization[7:])
+    if user_id is None:
+        raise HTTPException(status_code=403, detail="Invalid API Key")
+    return user_id
 
-    def log_message(self, format: str, *args: Any) -> None:
-        LOGGER.info("%s - %s", self.address_string(), format % args)
 
-    def _send(self, status: int, body: bytes, content_type: str) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.end_headers()
-        self.wfile.write(body)
+AuthenticatedUser = Annotated[str, Depends(authenticate)]
+Store = Annotated[JobStore, Depends(get_store)]
 
-    def _json(self, status: int, value: Any) -> None:
-        self._send(
-            status,
-            json.dumps(value, separators=(",", ":"), allow_nan=False).encode("utf-8"),
-            "application/json; charset=utf-8",
+
+def create_app(config: Config | None = None) -> FastAPI:
+    """Build an isolated FastAPI application, suitable for tests or serving."""
+    resolved = config or Config()
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        application.state.store = JobStore(resolved.database_path, resolved)
+        yield
+
+    application = FastAPI(
+        title="Distributed Job Queue API",
+        summary="Submit, inspect, and monitor durable asynchronous jobs.",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+    application.state.config = resolved
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
+    )
+
+    @application.middleware("http")
+    async def reject_oversized_requests(request: Request, call_next):
+        content_length = request.headers.get("content-length")
+        if request.method in {"POST", "PUT", "PATCH"} and content_length:
+            try:
+                too_large = int(content_length) > MAX_BODY_BYTES
+            except ValueError:
+                too_large = False
+            if too_large:
+                return JSONResponse(
+                    status_code=413,
+                    content={"error": "Request body too large"},
+                )
+        return await call_next(request)
+
+    @application.exception_handler(StarletteHTTPException)
+    async def handle_http_error(_request: Request, error: StarletteHTTPException) -> JSONResponse:
+        detail = error.detail if isinstance(error.detail, str) else "Request failed"
+        if error.status_code == 404 and detail == "Not Found":
+            detail = "Not found"
+        return JSONResponse(
+            status_code=error.status_code,
+            content={"error": detail},
+            headers=error.headers,
         )
 
-    def _file(self, path: Path, content_type: str) -> None:
-        try:
-            body = path.read_bytes()
-        except FileNotFoundError:
-            self._json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
-            return
-        self._send(HTTPStatus.OK, body, content_type)
+    @application.exception_handler(RequestValidationError)
+    async def handle_validation_error(
+        _request: Request,
+        error: RequestValidationError,
+    ) -> JSONResponse:
+        errors = error.errors()
+        if any(item.get("type") == "json_invalid" for item in errors):
+            message = "Invalid JSON body"
+        elif any(tuple(item.get("loc", ())) == ("body",) for item in errors):
+            message = "Missing request body"
+        elif any("payload" in item.get("loc", ()) for item in errors):
+            message = "Missing payload"
+        else:
+            message = "Invalid request"
+        return JSONResponse(status_code=400, content={"error": message})
 
-    def _authenticate(self) -> str | None:
-        header = self.headers.get("Authorization", "")
-        if not header:
-            self._json(HTTPStatus.UNAUTHORIZED, {"error": "Missing Authorization Header"})
-            return None
-        if not header.startswith("Bearer "):
-            self._json(HTTPStatus.FORBIDDEN, {"error": "Invalid API Key"})
-            return None
-        user_id = self.server.config.users.get(header[7:])
-        if user_id is None:
-            self._json(HTTPStatus.FORBIDDEN, {"error": "Invalid API Key"})
-            return None
-        return user_id
+    @application.exception_handler(Exception)
+    async def handle_unexpected_error(_request: Request, error: Exception) -> JSONResponse:
+        LOGGER.exception("Unhandled API request error", exc_info=error)
+        return JSONResponse(
+            status_code=500,
+            content={"error": "Internal server error"},
+        )
 
-    def do_OPTIONS(self) -> None:
-        self._send(HTTPStatus.NO_CONTENT, b"", "text/plain; charset=utf-8")
+    @application.get("/", include_in_schema=False)
+    def dashboard() -> FileResponse:
+        return FileResponse(PACKAGE_DIR / "templates" / "index.html")
 
-    def do_GET(self) -> None:
-        parsed = urlparse(self.path)
-        path = parsed.path
+    @application.get("/favicon.ico", include_in_schema=False, status_code=204)
+    def favicon() -> Response:
+        return Response(status_code=204)
 
-        if path == "/":
-            self._file(PACKAGE_DIR / "templates" / "index.html", "text/html; charset=utf-8")
-            return
-        if path == "/static/app.css":
-            self._file(PACKAGE_DIR / "static" / "app.css", "text/css; charset=utf-8")
-            return
-        if path == "/static/app.js":
-            self._file(PACKAGE_DIR / "static" / "app.js", "text/javascript; charset=utf-8")
-            return
-        if path == "/health":
-            self._json(HTTPStatus.OK, {"status": "ok"})
-            return
-        if path == "/favicon.ico":
-            self._send(HTTPStatus.NO_CONTENT, b"", "image/x-icon")
-            return
+    @application.get("/health", tags=["System"])
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
 
-        user_id = self._authenticate()
-        if user_id is None:
-            return
-
-        try:
-            if path == "/jobs":
-                self._list_jobs(user_id, parsed.query)
-            elif path.startswith("/jobs/"):
-                self._get_job(user_id, unquote(path.removeprefix("/jobs/")))
-            elif path == "/metrics":
-                LOGGER.info("[METRICS_SCRAPED] user=%s", user_id)
-                self._json(HTTPStatus.OK, self.server.store.metrics(user_id))
-            else:
-                self._json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
-        except Exception:
-            LOGGER.exception("Unhandled GET request error")
-            self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Internal server error"})
-
-    def _list_jobs(self, user_id: str, query: str) -> None:
-        from urllib.parse import parse_qs
-
-        parameters = parse_qs(query)
-        status = parameters.get("status", [None])[0]
+    @application.get("/jobs", tags=["Jobs"])
+    def list_jobs(
+        user_id: AuthenticatedUser,
+        store: Store,
+        status: Annotated[str | None, Query(description="Filter by job status")] = None,
+        limit: Annotated[str, Query(description="Maximum results, capped at 100")] = "50",
+    ) -> dict[str, list[dict[str, Any]]]:
         if status and status not in VALID_STATUSES:
-            self._json(HTTPStatus.BAD_REQUEST, {"error": "Invalid status"})
-            return
+            raise HTTPException(status_code=400, detail="Invalid status")
         try:
-            limit = int(parameters.get("limit", ["50"])[0])
+            resolved_limit = int(limit)
         except ValueError:
-            limit = 50
-        if limit <= 0:
-            limit = 50
-        self._json(
-            HTTPStatus.OK,
-            {"jobs": self.server.store.list_jobs(user_id, status, min(limit, 100))},
-        )
+            resolved_limit = 50
+        if resolved_limit <= 0:
+            resolved_limit = 50
+        return {"jobs": store.list_jobs(user_id, status, min(resolved_limit, 100))}
 
-    def _get_job(self, user_id: str, job_id: str) -> None:
-        if not job_id or "/" in job_id:
-            self._json(HTTPStatus.NOT_FOUND, {"error": "Job not found"})
-            return
-        job = self.server.store.get_job(user_id, job_id)
+    @application.get("/jobs/{job_id}", tags=["Jobs"])
+    def get_job(job_id: str, user_id: AuthenticatedUser, store: Store) -> dict[str, Any]:
+        job = store.get_job(user_id, job_id)
         if job is None:
-            self._json(HTTPStatus.NOT_FOUND, {"error": "Job not found"})
-            return
+            raise HTTPException(status_code=404, detail="Job not found")
         LOGGER.info("[JOB_FETCHED] job_id=%s user=%s", job_id, user_id)
-        self._json(HTTPStatus.OK, job)
+        return job
 
-    def do_POST(self) -> None:
-        parsed = urlparse(self.path)
-        if parsed.path != "/jobs":
-            self._json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
-            return
-
-        user_id = self._authenticate()
-        if user_id is None:
-            return
-
-        try:
-            content_length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            content_length = 0
-        if content_length <= 0:
-            self._json(HTTPStatus.BAD_REQUEST, {"error": "Missing request body"})
-            return
-        if content_length > MAX_BODY_BYTES:
-            self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Request body too large"})
-            return
-
-        try:
-            body = json.loads(
-                self.rfile.read(content_length),
-                parse_constant=reject_non_finite_json,
-            )
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
-            self._json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
-            return
-        if not isinstance(body, dict) or "payload" not in body or body["payload"] is None:
-            self._json(HTTPStatus.BAD_REQUEST, {"error": "Missing payload"})
-            return
-
-        idempotency_key = self.headers.get("Idempotency-Key") or None
+    @application.post(
+        "/jobs",
+        tags=["Jobs"],
+        status_code=201,
+        responses={200: {"description": "Existing idempotent submission"}},
+    )
+    def submit_job(
+        request_body: JobSubmissionRequest,
+        user_id: AuthenticatedUser,
+        store: Store,
+        idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    ) -> Response:
+        if idempotency_key:
+            idempotency_key = idempotency_key.strip() or None
         if idempotency_key and len(idempotency_key) > 255:
-            self._json(HTTPStatus.BAD_REQUEST, {"error": "Idempotency key is too long"})
-            return
+            raise HTTPException(status_code=400, detail="Idempotency key is too long")
 
         try:
-            result, created = self.server.store.submit_job(
+            result, created = store.submit_job(
                 user_id,
-                body["payload"],
+                request_body.payload,
                 idempotency_key,
             )
         except QueueLimitError as error:
-            self._json(HTTPStatus.TOO_MANY_REQUESTS, {"error": str(error)})
-            return
-        except (TypeError, ValueError):
-            self._json(HTTPStatus.BAD_REQUEST, {"error": "Payload must be valid JSON"})
-            return
-        except Exception:
-            LOGGER.exception("Unhandled job submission error")
-            self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Internal server error"})
-            return
+            raise HTTPException(status_code=429, detail=str(error)) from error
+        except (TypeError, ValueError) as error:
+            raise HTTPException(status_code=400, detail="Payload must be valid JSON") from error
 
         LOGGER.info("[JOB_SUBMITTED] job_id=%s user=%s", result["job_id"], user_id)
-        self._json(HTTPStatus.CREATED if created else HTTPStatus.OK, result)
+        return JSONResponse(status_code=201 if created else 200, content=result)
+
+    @application.get("/metrics", tags=["Monitoring"])
+    def metrics(user_id: AuthenticatedUser, store: Store) -> dict[str, int]:
+        LOGGER.info("[METRICS_SCRAPED] user=%s", user_id)
+        return store.metrics(user_id)
+
+    application.mount(
+        "/static",
+        StaticFiles(directory=PACKAGE_DIR / "static"),
+        name="static",
+    )
+    return application
 
 
-def create_server(config: Config | None = None) -> JobProcessorServer:
-    resolved = config or Config()
-    store = JobStore(resolved.database_path, resolved)
-    return JobProcessorServer((resolved.host, resolved.port), store, resolved)
+app = create_app()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run the job processor API and dashboard")
+    parser = argparse.ArgumentParser(description="Run the FastAPI job processor and dashboard")
     parser.add_argument("--host", default=None, help="Listening host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=None, help="Listening port (default: 4000)")
     parser.add_argument("--db", default=None, help="SQLite database path (default: queue.db)")
@@ -228,14 +235,8 @@ def main() -> None:
         database_path=Path(args.db).resolve() if args.db else defaults.database_path,
     )
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    server = create_server(config)
-    print(f"Server running on http://{config.host}:{server.server_port}", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nStopping server", flush=True)
-    finally:
-        server.server_close()
+    print(f"FastAPI server running on http://{config.host}:{config.port}", flush=True)
+    uvicorn.run(create_app(config), host=config.host, port=config.port, log_level="info")
 
 
 if __name__ == "__main__":

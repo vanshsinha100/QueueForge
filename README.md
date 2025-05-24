@@ -1,6 +1,6 @@
-# Distributed Job Queue — Python Edition
+# Distributed Job Queue — FastAPI Edition
 
-A dependency-free Python remake of the original Express/React prototype. It keeps the same queue behavior and REST API while serving the dashboard directly from the Python web process.
+A Python remake of the original Express/React prototype, now powered by FastAPI and Uvicorn. It keeps the same queue behavior and REST API while serving the dashboard directly from the API process.
 
 ## What it includes
 
@@ -11,14 +11,15 @@ A dependency-free Python remake of the original Express/React prototype. It keep
 - Per-user submission limits and running-job quotas
 - Idempotent job submission
 - Bearer API-key authentication
+- FastAPI request validation and automatic OpenAPI documentation
 - Live dashboard polling, metrics, job submission, and detail inspection
 - Expired-lease recovery when a worker disappears
-- Standard-library tests; no third-party packages
+- Tests built with `unittest` and FastAPI's `TestClient`
 
 ## Architecture
 
 ```text
-Browser dashboard ── REST ──> Python HTTP server ──> SQLite
+Browser dashboard ── REST ──> FastAPI / Uvicorn ──> SQLite
                                                      ▲
                                                      │ poll / lease / ack
                                                      │
@@ -27,7 +28,15 @@ Browser dashboard ── REST ──> Python HTTP server ──> SQLite
 
 ## Run it
 
-Python 3.11 or newer is required. Open two terminals from this directory.
+Python 3.11 or newer is required. Install the project and test dependencies first:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[test]'
+```
+
+Then open two terminals from this directory.
 
 Terminal 1 — API and dashboard:
 
@@ -42,6 +51,10 @@ python3 run_worker.py
 ```
 
 Open [http://localhost:4000](http://localhost:4000). Both commands use `queue.db` in the current directory by default.
+
+FastAPI's interactive API documentation is available at
+[http://localhost:4000/docs](http://localhost:4000/docs), with the OpenAPI schema at
+[http://localhost:4000/openapi.json](http://localhost:4000/openapi.json).
 
 The worker intentionally simulates 1–3 seconds of work and a 30% failure rate, matching the original prototype. Failed jobs are retried up to three times before moving to the DLQ.
 
@@ -120,9 +133,8 @@ Worker(store, config, processor=process).run_forever()
 python3 -m unittest discover -v
 ```
 
-The suite covers authentication, submission, listing, details, metrics, idempotency, user isolation, successful acknowledgement, retries/DLQ, and expired-lease recovery.
+The suite covers FastAPI validation and OpenAPI generation, authentication, submission, listing, details, metrics, idempotency, user isolation, successful acknowledgement, retries/DLQ, and expired-lease recovery.
 
 ## Prototype trade-offs
 
 SQLite and polling keep local setup simple, but SQLite's write concurrency and polling latency make this unsuitable for high-throughput production workloads. A production version would normally use a managed queue or broker, stronger authentication, structured telemetry, retry backoff, and worker autoscaling.
-

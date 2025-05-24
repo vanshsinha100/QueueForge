@@ -5,8 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "job-processor"
 version = "1.0.0"
-description = "A dependency-free distributed job queue prototype with a web dashboard"
+description = "A FastAPI distributed job queue prototype with a web dashboard"
 requires-python = ">=3.11"
+dependencies = [
+    "fastapi==0.141.1",
+    "uvicorn==0.52.4",
+]
+
+[project.optional-dependencies]
+test = ["httpx2==2.9.1"]
 
 [project.scripts]
 job-processor-server = "job_processor.api:main"
